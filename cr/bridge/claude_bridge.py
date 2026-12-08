@@ -19,9 +19,11 @@ sessions and only sends the NEW user message:
 The state key = system prompt + roles + assistant replies. User texts are left out on purpose:
 Open WebUI injects RAG context into user messages, which would otherwise never match.
 
-Auth for Claude (whichever is set in the environment):
-  CLAUDE_CODE_OAUTH_TOKEN  - Claude subscription token from `claude setup-token`
-  ANTHROPIC_API_KEY        - Anthropic API key
+Auth for Claude, in the order Claude Code itself uses:
+  CLAUDE_CODE_OAUTH_TOKEN  - Claude subscription token from `claude setup-token` (optional)
+  ANTHROPIC_API_KEY        - Anthropic API key (optional)
+  otherwise                - the normal Claude Code sign-in, done by an Inkwell admin on the
+                             /claude-auth/ page (see claude_login.py); stored in CLAUDE_CONFIG_DIR
 
 Settings:
   BRIDGE_API_KEY           - if set, callers must send `Authorization: Bearer <key>`
@@ -48,6 +50,8 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+import claude_login
 
 log = logging.getLogger("bridge")
 logging.basicConfig(level=os.environ.get("BRIDGE_LOG_LEVEL", "INFO"),
@@ -88,6 +92,8 @@ IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 DATA_URL = re.compile(r"^data:([\w/+.-]+);base64,(.*)$", re.S)
 
 app = FastAPI(title="inkwell-bridge")
+claude_login.init(CLAUDE, WORKDIR)
+app.include_router(claude_login.router)
 
 
 # ---------------------------------------------------------------- state map
@@ -277,6 +283,9 @@ async def converse(model_alias, messages):
             STATE.drop(prefix_key)
             continue
         if failed:
+            if not out and not await claude_login.LOGIN.logged_in():
+                failed = ("Claude не подключён. Администратор Inkwell может подключить его здесь: "
+                          + claude_login.public_url())
             yield ("error", failed)
         if session and out and not failed:
             reply = {"role": "assistant", "content": "".join(out)}

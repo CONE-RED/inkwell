@@ -69,12 +69,24 @@ services:
     environment:
       BRIDGE_API_KEY: ${BRIDGE_API_KEY:?set in .env}
       BRIDGE_CONCURRENCY: ${BRIDGE_CONCURRENCY:-4}
-      # one of the two (see .env.example)
+      # "Connect Claude" page: admins sign in with their Claude account like in Claude Code.
+      BRIDGE_WEBUI_URL: http://inkwell-webui:8080          # checks the caller is an Inkwell admin
+      BRIDGE_PUBLIC_ORIGIN: https://inkwell.apps.cone.red
+      # optional overrides instead of the sign-in (see .env.example)
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     networks:
-      - internal                         # not on proxy: unreachable from outside
+      - internal
+      - proxy                            # ONLY /claude-auth/ is routed; /v1 also needs BRIDGE_API_KEY
     mem_limit: 2g
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.inkwell-claude-auth.rule=Host(`inkwell.apps.cone.red`) && PathPrefix(`/claude-auth`)"
+      - "traefik.http.routers.inkwell-claude-auth.priority=100"
+      - "traefik.http.routers.inkwell-claude-auth.entrypoints=websecure"
+      - "traefik.http.routers.inkwell-claude-auth.tls.certresolver=le"
+      - "traefik.http.services.inkwell-claude-auth.loadbalancer.server.port=8765"
     read_only: true
     tmpfs:
       - /tmp

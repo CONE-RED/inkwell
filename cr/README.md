@@ -14,10 +14,10 @@
 браузер ──HTTPS──> Traefik ──> inkwell-webui (Open WebUI, порт 8080, сеть proxy + internal)
                                      │  OpenAI-совместимый API, Bearer BRIDGE_API_KEY
                                      ▼
-                               inkwell-bridge (сеть internal, наружу не торчит)
+                               inkwell-bridge (internal; через proxy наружу только /claude-auth)
                                      │  `claude -p` без инструментов, MCP и сохранения сессий
                                      ▼
-                               Claude (подписка через CLAUDE_CODE_OAUTH_TOKEN или API-ключ)
+                               Claude (вход через /claude-auth, как в Claude Code)
 ```
 
 | Путь | Что |
@@ -32,7 +32,7 @@
 
 - **`cr-deploy.yml`** — на push в `main` (изменения в `cr/`): валидация compose → сборка → smoke-тест моста →
   Trivy (мост блокирующий, образ upstream только отчёт) → на сервере: git sync → бэкап → `compose up` →
-  ожидание healthcheck → проверки (публичный `/health`, регистрация закрыта, webui видит мост, мост вне сети proxy).
+  ожидание healthcheck → проверки (публичный `/health`, регистрация закрыта, webui видит мост, `/claude-auth` закрыт без админа, `/v1` моста не публичен).
   На PR выполняется только проверочная часть. При падении в Summary есть команды отката.
 - **`cr-upstream-bump.yml`** — по понедельникам проверяет новый релиз Open WebUI; если есть, пушит ветку
   `cr/bump-open-webui-<версия>`, гоняет на ней проверки и открывает issue со ссылкой «создать PR»
@@ -48,7 +48,6 @@ ssh deployer@46.225.180.227
 git clone --depth 1 https://github.com/CONE-RED/inkwell.git /opt/platform/apps/inkwell
 cd /opt/platform/apps/inkwell
 ADMIN_EMAIL=you@cone.red bash cr/scripts/init-env.sh
-nano cr/.env          # вписать CLAUDE_CODE_OAUTH_TOKEN или ANTHROPIC_API_KEY
 cd cr && docker compose up -d --build
 ```
 
@@ -56,11 +55,17 @@ cd cr && docker compose up -d --build
 
 ## Доступ к Claude
 
-- **Подписка:** на своём компьютере `claude setup-token` → токен в `CLAUDE_CODE_OAUTH_TOKEN`.
-  Подходит для личного использования; если пишет несколько человек, все упираются в лимиты одной подписки.
-- **API-ключ** (`ANTHROPIC_API_KEY`) — оплата за токены, правильный вариант для команды.
+Как в CoVibeCode / Claude Code: обычный вход в аккаунт Claude, без токенов в `.env`.
 
-После правки `.env`: `cd cr && docker compose up -d bridge`.
+1. Войти в Inkwell админом → открыть **https://inkwell.apps.cone.red/claude-auth/**.
+2. «Подключить Claude» → откроется claude.ai → разрешить → скопировать код → вставить → «Готово».
+
+Мост запускает `claude auth login` и передаёт ему код; учётка лежит в volume `inkwell_claude-sessions`
+(`CLAUDE_CONFIG_DIR`), переживает рестарты и обновляется самим CLI. Если вход слетел, чат пишет ссылку на эту страницу.
+Страница доступна только админам Inkwell (мост проверяет сессию через Open WebUI), POST — только с нашего origin.
+
+Необязательно: `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`) или `ANTHROPIC_API_KEY` в `cr/.env` перекрывают вход
+(для команды на API-ключе). После правки `.env`: `cd cr && docker compose up -d bridge`.
 
 ## Важно
 

@@ -16,12 +16,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 # build tooling is not needed at runtime (and carries its own CVEs)
 RUN pip uninstall -y pip setuptools wheel 2>/dev/null; true
 COPY --from=claude /claude /usr/local/bin/claude
-COPY claude_bridge.py .
+COPY claude_bridge.py claude_login.py ./
 
 RUN useradd --create-home --uid 1000 app && install -d -o app -g app /home/app/.claude
+# CLAUDE_CONFIG_DIR keeps the sign-in (credentials + account) in the claude-sessions volume
+# instead of ~/.claude.json, which lives on a tmpfs here.
 ENV BRIDGE_HOST=0.0.0.0 \
     BRIDGE_PORT=8765 \
     BRIDGE_WORKDIR=/home/app/workdir \
+    CLAUDE_CONFIG_DIR=/home/app/.claude \
     DISABLE_AUTOUPDATER=1 \
     PYTHONUNBUFFERED=1
 USER app
