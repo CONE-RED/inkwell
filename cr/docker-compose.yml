@@ -29,6 +29,7 @@ services:
       WEBUI_NAME: Inkwell
       ENABLE_OLLAMA_API: "False"
       ENABLE_OPENAI_API: "True"
+      ENABLE_FORWARD_USER_INFO_HEADERS: "True"             # bridge runs each user on their OWN Claude account
       OPENAI_API_BASE_URL: http://inkwell-bridge:8765/v1   # container_name, never a bare service name on shared networks
       DEFAULT_MODELS: claude-sonnet
       SYSTEM_MODEL_EXTERNAL: claude-haiku                  # titles etc. run on Haiku
@@ -69,12 +70,10 @@ services:
     environment:
       BRIDGE_API_KEY: ${BRIDGE_API_KEY:?set in .env}
       BRIDGE_CONCURRENCY: ${BRIDGE_CONCURRENCY:-4}
-      # "Connect Claude" page: admins sign in with their Claude account like in Claude Code.
-      BRIDGE_WEBUI_URL: http://inkwell-webui:8080          # checks the caller is an Inkwell admin
+      # /claude-auth/: every user connects their own Claude account (sign-in like Claude Code).
+      # No shared account: there is deliberately no CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY here.
+      BRIDGE_WEBUI_URL: http://inkwell-webui:8080          # resolves the caller's Inkwell session
       BRIDGE_PUBLIC_ORIGIN: https://inkwell.apps.cone.red
-      # optional overrides instead of the sign-in (see .env.example)
-      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     networks:
       - internal
       - proxy                            # ONLY /claude-auth/ is routed; /v1 also needs BRIDGE_API_KEY

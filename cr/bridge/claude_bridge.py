@@ -19,11 +19,10 @@ sessions and only sends the NEW user message:
 The state key = system prompt + roles + assistant replies. User texts are left out on purpose:
 Open WebUI injects RAG context into user messages, which would otherwise never match.
 
-Auth for Claude, in the order Claude Code itself uses:
-  CLAUDE_CODE_OAUTH_TOKEN  - Claude subscription token from `claude setup-token` (optional)
-  ANTHROPIC_API_KEY        - Anthropic API key (optional)
-  otherwise                - the normal Claude Code sign-in, done by an Inkwell admin on the
-                             /claude-auth/ page (see claude_login.py); stored in CLAUDE_CONFIG_DIR
+Auth for Claude: every Inkwell user signs in with their OWN Claude account on /claude-auth/
+(see claude_login.py). Open WebUI tells us who is asking (ENABLE_FORWARD_USER_INFO_HEADERS ->
+X-OpenWebUI-User-Id); each user's claude runs with their own CLAUDE_CONFIG_DIR. No shared account:
+server-wide CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY are deliberately ignored.
 
 Settings:
   BRIDGE_API_KEY           - if set, callers must send `Authorization: Bearer <key>`
@@ -92,7 +91,7 @@ IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 DATA_URL = re.compile(r"^data:([\w/+.-]+);base64,(.*)$", re.S)
 
 app = FastAPI(title="inkwell-bridge")
-claude_login.init(CLAUDE, WORKDIR)
+claude_login.init(CLAUDE, WORKDIR, STATE_DIR / "users")
 app.include_router(claude_login.router)
 
 
@@ -129,8 +128,8 @@ class StateMap:
         removed = 0
         # ONLY the bridge's own project dir (Claude Code names it after the cwd), never the
         # user's other Claude Code sessions.
-        own = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(WORKDIR))
-        for f in own.glob("*.jsonl") if own.is_dir() else []:
+        own = re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(WORKDIR))
+        for f in (STATE_DIR / "users").glob(f"*/projects/{own}/*.jsonl"):
             if f.stem not in live and f.stat().st_mtime < time.time() - 3600:
                 f.unlink(missing_ok=True)
                 removed += 1
@@ -140,8 +139,8 @@ class StateMap:
 STATE = StateMap(STATE_DIR / "bridge-state.sqlite")
 
 
-def state_key(system: str, convo: list) -> str:
-    h = hashlib.sha256(system.encode())
+def state_key(uid: str, system: str, convo: list) -> str:
+    h = hashlib.sha256(uid.encode() + b"" + system.encode())
     for m in convo:
         h.update(b"\x00" + m["role"].encode())
         if m["role"] == "assistant":
@@ -196,7 +195,7 @@ def transcript_blocks(convo: list) -> list:
 
 # ---------------------------------------------------------------- claude process
 
-async def run_claude(model_alias, system, blocks, resume=None):
+async def run_claude(uid, model_alias, system, blocks, resume=None):
     """Yields ("text", str) / ("session", id) / ("error", str) / ("usage", dict)."""
     args = [
         CLAUDE, "-p",
@@ -214,7 +213,7 @@ async def run_claude(model_alias, system, blocks, resume=None):
            "message": {"role": "user", "content": blocks}}
     async with SEM:
         proc = await asyncio.create_subprocess_exec(
-            *args, cwd=WORKDIR,
+            *args, cwd=WORKDIR, env=claude_login.claude_env(uid),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024,
         )
@@ -249,7 +248,7 @@ async def run_claude(model_alias, system, blocks, resume=None):
                 proc.kill()
 
 
-async def converse(model_alias, messages):
+async def converse(uid, model_alias, messages):
     """Resume when possible, fall back to a transcript replay; remember the new state."""
     system = "\n\n".join(_plain_text(m["content"]) for m in messages if m.get("role") == "system") or DEFAULT_SYSTEM
     convo = [m for m in messages if m.get("role") in ("user", "assistant")]
@@ -257,7 +256,7 @@ async def converse(model_alias, messages):
         yield ("error", "last message must be from the user")
         return
 
-    prefix_key = state_key(system, convo[:-1])
+    prefix_key = state_key(uid, system, convo[:-1])
     resume = STATE.get(prefix_key) if len(convo) > 1 else None
     attempts = [("resume", resume)] if resume else []
     attempts.append(("replay" if len(convo) > 1 else "new", None))
@@ -265,7 +264,7 @@ async def converse(model_alias, messages):
     for mode, sid in attempts:
         blocks = to_blocks(convo[-1].get("content")) if mode != "replay" else transcript_blocks(convo)
         out, session, failed = [], None, None
-        async for kind, val in run_claude(model_alias, system, blocks, resume=sid):
+        async for kind, val in run_claude(uid, model_alias, system, blocks, resume=sid):
             if kind == "session":
                 session = val
             elif kind == "text":
@@ -283,13 +282,13 @@ async def converse(model_alias, messages):
             STATE.drop(prefix_key)
             continue
         if failed:
-            if not out and not await claude_login.LOGIN.logged_in():
-                failed = ("Claude не подключён. Администратор Inkwell может подключить его здесь: "
+            if not out and not await claude_login.login_for(uid).logged_in():
+                failed = ("Ваш Claude не подключён. Подключите свой аккаунт Claude: "
                           + claude_login.public_url())
             yield ("error", failed)
         if session and out and not failed:
             reply = {"role": "assistant", "content": "".join(out)}
-            STATE.put(state_key(system, convo + [reply]), session)
+            STATE.put(state_key(uid, system, convo + [reply]), session)
         return
 
 
@@ -345,6 +344,7 @@ async def chat(req: Request):
     model = body.get("model", "claude-sonnet")
     alias = MODELS.get(model, model)
     messages = body.get("messages", [])
+    uid = req.headers.get("x-openwebui-user-id", "").strip()
     cid = "chatcmpl-" + uuid.uuid4().hex
     created = int(time.time())
 
@@ -354,10 +354,17 @@ async def chat(req: Request):
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         }, ensure_ascii=False) + "\n\n"
 
+    async def turns():
+        if not uid:  # Open WebUI must forward the user (ENABLE_FORWARD_USER_INFO_HEADERS)
+            yield ("error", "bridge: request has no X-OpenWebUI-User-Id, cannot pick the user's Claude account")
+            return
+        async for ev in converse(uid, alias, messages):
+            yield ev
+
     if body.get("stream"):
         async def gen():
             yield chunk({"role": "assistant"})
-            async for kind, val in converse(alias, messages):
+            async for kind, val in turns():
                 if kind == "text":
                     yield chunk({"content": val})
                 elif kind == "error":
@@ -367,7 +374,7 @@ async def chat(req: Request):
         return StreamingResponse(gen(), media_type="text/event-stream")
 
     out, usage = [], {}
-    async for kind, val in converse(alias, messages):
+    async for kind, val in turns():
         if kind == "text":
             out.append(val)
         elif kind == "error":

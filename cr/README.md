@@ -17,7 +17,7 @@
                                inkwell-bridge (internal; через proxy наружу только /claude-auth)
                                      │  `claude -p` без инструментов, MCP и сохранения сессий
                                      ▼
-                               Claude (вход через /claude-auth, как в Claude Code)
+                               Claude — у каждого пользователя СВОЙ аккаунт (вход на /claude-auth, как в Claude Code)
 ```
 
 | Путь | Что |
@@ -32,7 +32,7 @@
 
 - **`cr-deploy.yml`** — на push в `main` (изменения в `cr/`): валидация compose → сборка → smoke-тест моста →
   Trivy (мост блокирующий, образ upstream только отчёт) → на сервере: git sync → бэкап → `compose up` →
-  ожидание healthcheck → проверки (публичный `/health`, регистрация закрыта, webui видит мост, `/claude-auth` закрыт без админа, `/v1` моста не публичен).
+  ожидание healthcheck → проверки (публичный `/health`, регистрация закрыта, webui видит мост, `/claude-auth` закрыт без входа, `/v1` моста не публичен).
   На PR выполняется только проверочная часть. При падении в Summary есть команды отката.
 - **`cr-upstream-bump.yml`** — по понедельникам проверяет новый релиз Open WebUI; если есть, пушит ветку
   `cr/bump-open-webui-<версия>`, гоняет на ней проверки и открывает issue со ссылкой «создать PR»
@@ -55,17 +55,16 @@ cd cr && docker compose up -d --build
 
 ## Доступ к Claude
 
-Как в CoVibeCode / Claude Code: обычный вход в аккаунт Claude, без токенов в `.env`.
+У каждого пользователя **свой** аккаунт Claude, общего нет. Вход тот же, что в Claude Code / CoVibeCode.
 
-1. Войти в Inkwell админом → открыть **https://inkwell.apps.cone.red/claude-auth/**.
-2. «Подключить Claude» → откроется claude.ai → разрешить → скопировать код → вставить → «Готово».
+1. Пользователь входит в Inkwell. Пока Claude не подключён, сверху висит плашка «Подключите свой аккаунт Claude».
+2. **https://inkwell.apps.cone.red/claude-auth/** → «Подключить Claude» → claude.ai → разрешить → код → «Готово».
 
-Мост запускает `claude auth login` и передаёт ему код; учётка лежит в volume `inkwell_claude-sessions`
-(`CLAUDE_CONFIG_DIR`), переживает рестарты и обновляется самим CLI. Если вход слетел, чат пишет ссылку на эту страницу.
-Страница доступна только админам Inkwell (мост проверяет сессию через Open WebUI), POST — только с нашего origin.
-
-Необязательно: `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`) или `ANTHROPIC_API_KEY` в `cr/.env` перекрывают вход
-(для команды на API-ключе). После правки `.env`: `cd cr && docker compose up -d bridge`.
+Как устроено: Open WebUI передаёт мосту id пользователя (`ENABLE_FORWARD_USER_INFO_HEADERS`), мост запускает
+`claude` этого пользователя с его `CLAUDE_CONFIG_DIR` = `~/.claude/users/<id>` в volume `inkwell_claude-sessions`.
+Учётки, сессии и кэш не смешиваются между людьми, переживают рестарты, токен обновляет сам CLI.
+`/claude-auth` проверяет сессию Inkwell через Open WebUI (pending-пользователям нельзя), POST — только с нашего origin.
+Общие `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` мост намеренно игнорирует.
 
 ## Важно
 

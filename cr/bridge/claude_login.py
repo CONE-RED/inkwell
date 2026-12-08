@@ -1,21 +1,24 @@
 """
-"Connect Claude" page for the bridge: the same OAuth sign-in CoVibeCode does locally
-(`claude auth login`), driven from the browser because the bridge runs on a server.
+"Connect your Claude" page: every Inkwell user signs in with THEIR OWN Claude account, the same
+OAuth sign-in Claude Code / CoVibeCode do (`claude auth login`), driven from the browser because
+the bridge runs on a server. There is no shared account.
 
-  GET  /claude-auth/         page (admin of Inkwell only)
-  GET  /claude-auth/status   {loggedIn, email, ...} from `claude auth status`
-  POST /claude-auth/start    spawns `claude auth login`, returns the claude.ai URL
+  GET  /claude-auth/         page
+  GET  /claude-auth/status   {loggedIn, email, ...}; ?quick=1 = cached yes/no only (for the banner)
+  POST /claude-auth/start    spawns `claude auth login` for the caller, returns the claude.ai URL
   POST /claude-auth/code     feeds the code claude.ai shows back into that process
-  POST /claude-auth/logout   `claude auth logout`
+  POST /claude-auth/logout   `claude auth logout` for the caller
 
-Credentials land in CLAUDE_CONFIG_DIR (the claude-sessions volume), so they survive restarts
-and the CLI refreshes the token by itself, exactly like a local Claude Code install.
+Each user gets their own CLAUDE_CONFIG_DIR (users/<open-webui user id> in the claude-sessions
+volume): credentials, sessions and prompt cache never mix between people, survive restarts, and the
+CLI refreshes the token by itself.
 
-Who may use it: the caller's Open WebUI session (the `token` cookie) is checked against
-Open WebUI itself (BRIDGE_WEBUI_URL /api/v1/auths/) and must belong to an admin.
-POSTs must also come from BRIDGE_PUBLIC_ORIGIN (CSRF).
+Who is calling: the Open WebUI session (`token` cookie) is checked against Open WebUI itself
+(BRIDGE_WEBUI_URL /api/v1/auths/); pending users are refused. POSTs must come from
+BRIDGE_PUBLIC_ORIGIN (CSRF).
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -23,6 +26,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
@@ -34,15 +38,42 @@ PUBLIC_ORIGIN = os.environ.get("BRIDGE_PUBLIC_ORIGIN", "").rstrip("/")
 LOGIN_TTL = 15 * 60
 URL_RE = re.compile(r"https://\S+")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+# a server-wide token/key would silently put everyone on one account
+SHARED_AUTH_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 router = APIRouter(prefix="/claude-auth")
+CLAUDE = WORKDIR = USERS_DIR = None  # set by init()
+
+
+def init(claude_bin, workdir, users_dir: Path):
+    global CLAUDE, WORKDIR, USERS_DIR
+    CLAUDE, WORKDIR, USERS_DIR = claude_bin, workdir, users_dir
+    USERS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _clean(s: str) -> str:
     return ANSI_RE.sub("", s).replace("\r", "").strip()
 
 
-# ---------------------------------------------------------------- access control
+def user_dir(uid: str) -> Path:
+    """The user's own CLAUDE_CONFIG_DIR."""
+    name = uid if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", uid) else hashlib.sha256(uid.encode()).hexdigest()
+    d = USERS_DIR / name
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def claude_env(uid: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in SHARED_AUTH_ENV}
+    env["CLAUDE_CONFIG_DIR"] = str(user_dir(uid))
+    return env
+
+
+def public_url() -> str:
+    return (PUBLIC_ORIGIN or "") + "/claude-auth/"
+
+
+# ---------------------------------------------------------------- who is calling
 
 def _webui_user(token: str):
     req = urllib.request.Request(WEBUI_URL + "/api/v1/auths/", headers={"Authorization": f"Bearer {token}"})
@@ -53,33 +84,32 @@ def _webui_user(token: str):
         return None
 
 
-async def require_admin(req: Request, mutating: bool = False):
+async def require_user(req: Request, mutating: bool = False) -> str:
     if not WEBUI_URL:
         raise HTTPException(503, "BRIDGE_WEBUI_URL is not set")
     if mutating and PUBLIC_ORIGIN and req.headers.get("origin", "").rstrip("/") != PUBLIC_ORIGIN:
         raise HTTPException(403, "bad origin")
     token = req.cookies.get("token") or req.headers.get("authorization", "").removeprefix("Bearer ").strip()
-    if not token:
+    user = await asyncio.to_thread(_webui_user, token) if token else None
+    if not user or not user.get("id"):
         raise HTTPException(401, "not signed in to Inkwell")
-    user = await asyncio.to_thread(_webui_user, token)
-    if not user:
-        raise HTTPException(401, "not signed in to Inkwell")
-    if user.get("role") != "admin":
-        raise HTTPException(403, "admins only")
-    return user
+    if user.get("role") not in ("admin", "user"):
+        raise HTTPException(403, "your Inkwell account is not approved yet")
+    return user["id"]
 
 
-# ---------------------------------------------------------------- claude CLI
+# ---------------------------------------------------------------- claude CLI, per user
 
 class Login:
-    """One pending `claude auth login` at a time."""
+    """One user's sign-in: at most one pending `claude auth login`."""
 
-    def __init__(self, claude_bin, workdir):
-        self.claude, self.workdir = claude_bin, workdir
+    def __init__(self, uid: str):
+        self.uid = uid
         self.proc = None
         self.out = ""
         self.started = 0.0
         self.lock = asyncio.Lock()
+        self.cache = (0.0, None)
 
     async def _drain(self, proc):
         while True:
@@ -87,6 +117,11 @@ class Login:
             if not chunk:
                 break
             self.out += chunk.decode("utf-8", "replace")
+
+    async def _expire(self, proc):
+        await asyncio.sleep(LOGIN_TTL)
+        if proc.returncode is None:
+            proc.kill()
 
     def _kill(self):
         if self.proc and self.proc.returncode is None:
@@ -99,15 +134,16 @@ class Login:
             self.out = ""
             self.started = time.time()
             self.proc = await asyncio.create_subprocess_exec(
-                self.claude, "auth", "login", "--claudeai", cwd=self.workdir,
+                CLAUDE, "auth", "login", "--claudeai", cwd=WORKDIR,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT, env={**os.environ, "BROWSER": "true"},
+                stderr=asyncio.subprocess.STDOUT, env={**claude_env(self.uid), "BROWSER": "true"},
             )
             asyncio.create_task(self._drain(self.proc))
+            asyncio.create_task(self._expire(self.proc))
             deadline = time.time() + 30
             while time.time() < deadline:
                 m = URL_RE.search(_clean(self.out))
-                if m and ("Paste code" in self.out or self.proc.returncode is not None):
+                if m and "Paste code" in self.out:
                     return m.group(0)
                 if self.proc.returncode is not None:
                     break
@@ -121,7 +157,7 @@ class Login:
             proc = self.proc
             if not proc or proc.returncode is not None or time.time() - self.started > LOGIN_TTL:
                 self._kill()
-                raise HTTPException(409, "sign-in expired, press Connect again")
+                raise HTTPException(409, "Вход устарел, нажмите «Подключить Claude» ещё раз")
             mark = len(self.out)
             proc.stdin.write(code.strip().encode() + b"\n")
             await proc.stdin.drain()
@@ -133,14 +169,15 @@ class Login:
             await asyncio.sleep(0.1)  # let the drain task pick up the last output
             msg = _clean(self.out[mark:])
             self.proc = None
+            self.cache = (0.0, None)
             if proc.returncode != 0:
                 raise HTTPException(400, msg or f"login failed (exit {proc.returncode})")
-            log.info("claude sign-in completed")
-            return {"ok": True, "message": msg}
+            log.info("claude sign-in completed for user %s", self.uid)
+            return {"ok": True}
 
     async def run(self, *args, timeout=20) -> str:
         p = await asyncio.create_subprocess_exec(
-            self.claude, *args, cwd=self.workdir,
+            CLAUDE, *args, cwd=WORKDIR, env=claude_env(self.uid),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
         try:
@@ -156,77 +193,69 @@ class Login:
             s = json.loads(raw[raw.index("{"):])
         except ValueError:
             return {"loggedIn": False, "error": _clean(raw)[-300:]}
+        self.cache = (time.time(), bool(s.get("loggedIn")))
         return s
 
-    # cached for the chat error path, so a broken login doesn't spawn a status check per message
-    _cache = (0.0, None)
-
     async def logged_in(self) -> bool:
-        t, v = self._cache
-        if v is None or time.time() - t > 30:
-            v = bool((await self.status()).get("loggedIn"))
-            self._cache = (time.time(), v)
-        return v
+        """Cached, so the banner and the chat error path don't spawn a check every time."""
+        t, v = self.cache
+        if v is None or time.time() - t > 60:
+            await self.status()
+        return bool(self.cache[1])
 
 
-LOGIN: Login = None  # set by the bridge
+_LOGINS: dict = {}
 
 
-def init(claude_bin, workdir):
-    global LOGIN
-    LOGIN = Login(claude_bin, workdir)
-
-
-def public_url() -> str:
-    return (PUBLIC_ORIGIN or "") + "/claude-auth/"
+def login_for(uid: str) -> Login:
+    if uid not in _LOGINS:
+        _LOGINS[uid] = Login(uid)
+    return _LOGINS[uid]
 
 
 # ---------------------------------------------------------------- HTTP
 
 @router.get("/status")
-async def status(req: Request):
-    await require_admin(req)
-    s = await LOGIN.status()
-    LOGIN._cache = (time.time(), bool(s.get("loggedIn")))
-    keep = ("loggedIn", "authMethod", "email", "orgName", "subscriptionType", "loginExpiresAt", "error")
+async def status(req: Request, quick: int = 0):
+    lg = login_for(await require_user(req))
+    if quick:
+        return {"loggedIn": await lg.logged_in()}
+    s = await lg.status()
+    keep = ("loggedIn", "authMethod", "email", "orgName", "subscriptionType", "error")
     return {k: s[k] for k in keep if k in s}
 
 
 @router.post("/start")
 async def start(req: Request):
-    await require_admin(req, mutating=True)
-    return {"url": await LOGIN.start()}
+    return {"url": await login_for(await require_user(req, mutating=True)).start()}
 
 
 @router.post("/code")
 async def code(req: Request):
-    await require_admin(req, mutating=True)
-    body = await req.json()
-    c = str(body.get("code", "")).strip()
+    uid = await require_user(req, mutating=True)
+    c = str((await req.json()).get("code", "")).strip()
     if not c or len(c) > 2000:
         raise HTTPException(400, "empty code")
-    res = await LOGIN.submit(c)
-    LOGIN._cache = (0.0, None)
-    return res
+    return await login_for(uid).submit(c)
 
 
 @router.post("/logout")
 async def logout(req: Request):
-    await require_admin(req, mutating=True)
-    out = await LOGIN.run("auth", "logout")
-    LOGIN._cache = (0.0, None)
-    return {"ok": True, "message": _clean(out)}
+    lg = login_for(await require_user(req, mutating=True))
+    await lg.run("auth", "logout")
+    lg.cache = (0.0, None)
+    return {"ok": True}
 
 
 @router.get("/", response_class=HTMLResponse)
 async def page():
-    # The page itself is static; every API call behind it checks the admin session.
+    # Static; every API call behind it checks the caller's Inkwell session.
     return PAGE
 
 
 PAGE = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Inkwell · Подключение Claude</title>
+<title>Inkwell · Ваш Claude</title>
 <style>
  :root{color-scheme:light dark;--fg:#1a1a1a;--mut:#6b6b6b;--bg:#fafaf9;--card:#fff;--bd:#e5e5e3;--acc:#c96442}
  @media(prefers-color-scheme:dark){:root{--fg:#ececec;--mut:#9a9a9a;--bg:#171717;--card:#212121;--bd:#333;--acc:#d97757}}
@@ -243,8 +272,9 @@ PAGE = """<!doctype html>
  ol{padding-left:20px}li{margin:6px 0}a{color:var(--acc)}.err{color:var(--acc);white-space:pre-wrap;font-size:14px}
  .row{display:flex;gap:8px;flex-wrap:wrap}[hidden]{display:none!important}
 </style></head><body><div class="card">
- <h1>Подключение Claude</h1>
- <div class="mut">Inkwell отвечает через вашу подписку Claude — как Claude Code на компьютере.</div>
+ <h1>Ваш Claude</h1>
+ <div class="mut">Inkwell отвечает через <b>вашу</b> подписку Claude — как Claude Code на компьютере.
+  Аккаунт виден только вам, у каждого пользователя он свой.</div>
  <div id="st" class="st">Проверяю…</div>
  <div id="connect" hidden>
   <div class="row"><button id="go">Подключить Claude</button>
@@ -270,10 +300,10 @@ function err(e){if(e)$('err').textContent=e.message||String(e)}
 async function refresh(){
  $('err').textContent='';
  try{const s=await api('status');const st=$('st');
-  if(s.loggedIn){st.className='st ok';st.textContent='✓ Claude подключён'+(s.email?' — '+s.email:'')+
-    (s.subscriptionType?' ('+s.subscriptionType+')':'')+(s.authMethod&&s.authMethod!=='claude.ai'?' · '+s.authMethod:'');
-   $('go').textContent='Переподключить';$('out').hidden=false}
-  else{st.className='st bad';st.textContent='Claude не подключён — чат не будет отвечать.';
+  if(s.loggedIn){st.className='st ok';st.textContent='✓ Подключён'+(s.email?': '+s.email:'')+
+    (s.subscriptionType?' ('+s.subscriptionType+')':'');
+   $('go').textContent='Подключить другой аккаунт';$('out').hidden=false}
+  else{st.className='st bad';st.textContent='Claude не подключён — без него чат не отвечает.';
    $('go').textContent='Подключить Claude';$('out').hidden=true}
   $('connect').hidden=false;$('step2').hidden=true}catch(e){err(e)}}
 $('go').onclick=async()=>{$('go').disabled=true;$('err').textContent='';
@@ -284,7 +314,7 @@ $('send').onclick=async()=>{const c=$('code').value.trim();if(!c)return;$('send'
  try{await api('code',{code:c});await refresh()}catch(e){err(e)}$('send').disabled=false};
 $('code').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
 $('cancel').onclick=refresh;
-$('out').onclick=async()=>{if(!confirm('Отключить Claude? Чат перестанет отвечать.'))return;
+$('out').onclick=async()=>{if(!confirm('Отключить ваш Claude? Чат перестанет отвечать, пока не подключите снова.'))return;
  try{await api('logout',{});await refresh()}catch(e){err(e)}};
 refresh();
 </script></body></html>"""

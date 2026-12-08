@@ -14,4 +14,4 @@ sed -e "s|^WEBUI_SECRET_KEY=.*|WEBUI_SECRET_KEY=$(rnd 48)|" \
     .env.example > .env
 chmod 600 .env
 echo "cr/.env created. Admin password: grep WEBUI_ADMIN_PASSWORD $(pwd)/.env"
-echo "Now put CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY into it."
+echo "Claude: each user connects their own account at /claude-auth/ after start."

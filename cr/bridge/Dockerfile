@@ -19,8 +19,8 @@ COPY --from=claude /claude /usr/local/bin/claude
 COPY claude_bridge.py claude_login.py ./
 
 RUN useradd --create-home --uid 1000 app && install -d -o app -g app /home/app/.claude
-# CLAUDE_CONFIG_DIR keeps the sign-in (credentials + account) in the claude-sessions volume
-# instead of ~/.claude.json, which lives on a tmpfs here.
+# Each user's Claude sign-in lives in ~/.claude/users/<id> (claude-sessions volume); the bridge sets
+# CLAUDE_CONFIG_DIR per process. The default below only covers stray CLI calls.
 ENV BRIDGE_HOST=0.0.0.0 \
     BRIDGE_PORT=8765 \
     BRIDGE_WORKDIR=/home/app/workdir \
