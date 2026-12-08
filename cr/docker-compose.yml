@@ -1,0 +1,89 @@
+# Inkwell = Open WebUI + Claude bridge, on the CONE-RED dev box behind Traefik.
+# https://inkwell.apps.cone.red  — box path /opt/platform/apps/inkwell/cr
+# Secrets come from cr/.env (mode 600, on the box only). See cr/.env.example.
+name: inkwell
+
+services:
+  webui:
+    build:
+      context: ./webui
+      args:
+        OWUI_VERSION: v0.14.0            # bumped by .github/workflows/cr-upstream-bump.yml
+    image: inkwell-webui:local
+    container_name: inkwell-webui
+    restart: unless-stopped
+    depends_on:
+      bridge:
+        condition: service_healthy
+    environment:
+      # --- secrets / per-box values (from .env) ---
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?set in .env}
+      OPENAI_API_KEY: ${BRIDGE_API_KEY:?set in .env}
+      WEBUI_ADMIN_EMAIL: ${WEBUI_ADMIN_EMAIL:-}        # creates the admin on first start only
+      WEBUI_ADMIN_PASSWORD: ${WEBUI_ADMIN_PASSWORD:-}
+      WEBUI_ADMIN_NAME: ${WEBUI_ADMIN_NAME:-Admin}
+      # --- fixed settings ---
+      # Most of these are Open WebUI "PersistentConfig": applied on the FIRST start, then the
+      # DB wins. Change them in Admin > Settings, or set RESET_CONFIG_ON_START=true once.
+      WEBUI_URL: https://inkwell.apps.cone.red
+      WEBUI_NAME: Inkwell
+      ENABLE_OLLAMA_API: "False"
+      ENABLE_OPENAI_API: "True"
+      OPENAI_API_BASE_URL: http://inkwell-bridge:8765/v1   # container_name, never a bare service name on shared networks
+      DEFAULT_MODELS: claude-sonnet
+      SYSTEM_MODEL_EXTERNAL: claude-haiku                  # titles etc. run on Haiku
+      ENABLE_TITLE_GENERATION: "True"
+      ENABLE_TAGS_GENERATION: "False"
+      ENABLE_FOLLOW_UP_GENERATION: "False"
+      ENABLE_AUTOCOMPLETE_GENERATION: "False"
+      ENABLE_SIGNUP: "False"                               # admin adds users in Admin > Users
+      DEFAULT_USER_ROLE: pending
+      ENABLE_ADMIN_CHAT_ACCESS: "False"                    # admins cannot read other people's chats
+      ENABLE_COMMUNITY_SHARING: "False"
+      ENABLE_VERSION_UPDATE_CHECK: "False"
+      WEBUI_SESSION_COOKIE_SECURE: "true"
+      WEBUI_AUTH_COOKIE_SECURE: "true"
+      SCARF_NO_ANALYTICS: "true"
+      DO_NOT_TRACK: "true"
+      ANONYMIZED_TELEMETRY: "false"
+    volumes:
+      - data:/app/backend/data
+    networks:
+      - proxy
+      - internal
+    mem_limit: 3g
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.inkwell.rule=Host(`inkwell.apps.cone.red`)"
+      - "traefik.http.routers.inkwell.entrypoints=websecure"
+      - "traefik.http.routers.inkwell.tls.certresolver=le"
+      - "traefik.http.services.inkwell.loadbalancer.server.port=8080"
+
+  bridge:
+    build:
+      context: ./bridge
+    image: inkwell-bridge:local
+    container_name: inkwell-bridge
+    restart: unless-stopped
+    environment:
+      BRIDGE_API_KEY: ${BRIDGE_API_KEY:?set in .env}
+      BRIDGE_CONCURRENCY: ${BRIDGE_CONCURRENCY:-4}
+      # one of the two (see .env.example)
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    networks:
+      - internal                         # not on proxy: unreachable from outside
+    mem_limit: 2g
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/node:uid=1000,gid=1000
+
+volumes:
+  data: {}
+
+networks:
+  proxy:
+    external: true
+  internal: {}

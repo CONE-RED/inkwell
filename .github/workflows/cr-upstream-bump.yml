@@ -1,0 +1,63 @@
+name: "CR: Open WebUI version bump"
+
+# Weekly: if open-webui has a newer release than the one pinned in cr/docker-compose.yml,
+# open a PR that bumps it. The PR runs the cr-deploy checks (build + scans); merging deploys.
+# Read the upstream changelog before merging: DB migrations are one-way (a backup is taken on deploy).
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare versions
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CURRENT=$(grep -oP 'OWUI_VERSION:\s*\Kv[0-9.]+' cr/docker-compose.yml)
+          LATEST=$(gh api repos/open-webui/open-webui/releases/latest --jq .tag_name)
+          echo "current=$CURRENT latest=$LATEST"
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          if [ "$CURRENT" != "$LATEST" ] && [ "$(printf '%s\n%s\n' "${CURRENT#v}" "${LATEST#v}" | sort -V | tail -1)" = "${LATEST#v}" ]; then
+            echo "newer=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open PR
+        if: steps.v.outputs.newer == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR: ${{ steps.v.outputs.current }}
+          NEW: ${{ steps.v.outputs.latest }}
+        run: |
+          BRANCH="cr/bump-open-webui-$NEW"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then echo "PR branch exists"; exit 0; fi
+          sed -i "s/OWUI_VERSION: $CUR/OWUI_VERSION: $NEW/" cr/docker-compose.yml
+          sed -i "s/^ARG OWUI_VERSION=$CUR/ARG OWUI_VERSION=$NEW/" cr/webui/Dockerfile
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git commit -am "cr: bump Open WebUI $CUR -> $NEW"
+          git push origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" \
+            --title "cr: bump Open WebUI $CUR → $NEW" \
+            --body "Upstream release notes: https://github.com/open-webui/open-webui/releases/tag/$NEW
+
+          Checklist before merge:
+          - [ ] read the release notes (breaking changes, migrations)
+          - [ ] checks are green
+          - merging deploys to https://inkwell.apps.cone.red (a data backup runs first)"
+          # PRs opened with GITHUB_TOKEN don't trigger pull_request workflows: start the checks
+          # explicitly (deploy job is skipped off main).
+          gh workflow run cr-deploy.yml --ref "$BRANCH"

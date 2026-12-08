@@ -1,0 +1,71 @@
+# Inkwell — CONE RED
+
+Наш форк [Open WebUI](https://github.com/open-webui/open-webui): чат с Claude для тех, кто пишет
+(книги, статьи, сценарии), где чаты, заметки и база знаний хранятся у нас, а не на claude.ai.
+
+**URL:** https://inkwell.apps.cone.red · **Сервер:** `deployer@46.225.180.227:/opt/platform/apps/inkwell`
+
+Всё наше лежит в `cr/` и `.github/workflows/cr-*.yml`. Остальное — upstream, его не трогаем:
+так обновления с upstream мерджатся без конфликтов.
+
+## Как устроено
+
+```
+браузер ──HTTPS──> Traefik ──> inkwell-webui (Open WebUI, порт 8080, сеть proxy + internal)
+                                     │  OpenAI-совместимый API, Bearer BRIDGE_API_KEY
+                                     ▼
+                               inkwell-bridge (сеть internal, наружу не торчит)
+                                     │  `claude -p` без инструментов, MCP и сохранения сессий
+                                     ▼
+                               Claude (подписка через CLAUDE_CODE_OAUTH_TOKEN или API-ключ)
+```
+
+| Путь | Что |
+|---|---|
+| `cr/docker-compose.yml` | сервисы, Traefik-лейблы, настройки Open WebUI |
+| `cr/webui/` | официальный образ Open WebUI (версия закреплена) + наши UI-дефолты (`static/loader.js`: крупнее текст, открытый сайдбар) |
+| `cr/bridge/` | мост OpenAI API → Claude Code CLI |
+| `cr/scripts/init-env.sh` | создаёт `cr/.env` со случайными секретами |
+| `cr/scripts/backup.sh` | бэкап БД и файлов в `~/backups/inkwell` (хранит 14 последних) |
+
+## CI/CD
+
+- **`cr-deploy.yml`** — на push в `main` (изменения в `cr/`): валидация compose → сборка → smoke-тест моста →
+  Trivy (мост блокирующий, образ upstream только отчёт) → на сервере: git sync → бэкап → `compose up` →
+  ожидание healthcheck → проверки (публичный `/health`, регистрация закрыта, webui видит мост, мост вне сети proxy).
+  На PR выполняется только проверочная часть. При падении в Summary есть команды отката.
+- **`cr-upstream-bump.yml`** — по понедельникам проверяет новый релиз Open WebUI и открывает PR с обновлением версии.
+  Перед merge прочитать release notes: миграции БД необратимы (бэкап делается автоматически).
+- Upstream-воркфлоу форка отключены в Actions (`gh workflow list --all`).
+- Секрет репозитория: `VPS_SSH_KEY`.
+
+## Первый запуск на сервере (один раз)
+
+```bash
+ssh deployer@46.225.180.227
+git clone --depth 1 https://github.com/CONE-RED/inkwell.git /opt/platform/apps/inkwell
+cd /opt/platform/apps/inkwell
+ADMIN_EMAIL=you@cone.red bash cr/scripts/init-env.sh
+nano cr/.env          # вписать CLAUDE_CODE_OAUTH_TOKEN или ANTHROPIC_API_KEY
+cd cr && docker compose up -d --build
+```
+
+Пароль админа: `grep WEBUI_ADMIN_PASSWORD /opt/platform/apps/inkwell/cr/.env`. Сменить после первого входа.
+
+## Доступ к Claude
+
+- **Подписка:** на своём компьютере `claude setup-token` → токен в `CLAUDE_CODE_OAUTH_TOKEN`.
+  Подходит для личного использования; если пишет несколько человек, все упираются в лимиты одной подписки.
+- **API-ключ** (`ANTHROPIC_API_KEY`) — оплата за токены, правильный вариант для команды.
+
+После правки `.env`: `cd cr && docker compose up -d bridge`.
+
+## Важно
+
+- Регистрация закрыта: пользователей добавляет админ в **Админ → Пользователи**.
+- Админы не читают чужие чаты (`ENABLE_ADMIN_CHAT_ACCESS=False`).
+- Большинство настроек Open WebUI применяются только при **первом** старте, дальше живут в БД.
+  Менять в админке или разово выставить `RESET_CONFIG_ON_START=true`.
+- Репозиторий **публичный** (так GitHub делает форки публичных репо): никаких секретов в git.
+- Брендинг Open WebUI (логотип, название) не убираем: см. https://docs.openwebui.com/license.
+- Мост передаёт только текст: картинки в сообщениях Claude не видит. Документы из базы знаний передаются как текст.
