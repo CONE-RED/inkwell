@@ -130,6 +130,15 @@ jobs:
           $SSH "cd $DEPLOY_PATH/cr && docker compose ps && docker compose logs --tail=60" || true
           exit 1
 
+      - name: Daily cleanup of deleted users' Claude accounts
+        run: |
+          # dry run proves the script works against the live containers before cron relies on it
+          $SSH "bash $DEPLOY_PATH/cr/scripts/prune-claude-accounts.sh --dry-run"
+          # idempotent: replace only our own line, keep everyone else's cron jobs
+          $SSH "mkdir -p \$HOME/logs && { crontab -l 2>/dev/null | grep -v 'prune-claude-accounts.sh' || true; \
+            echo '17 4 * * * bash $DEPLOY_PATH/cr/scripts/prune-claude-accounts.sh >> \$HOME/logs/inkwell-prune.log 2>&1'; } | crontab -"
+          $SSH "crontab -l | grep prune-claude-accounts"
+
       - name: Smoke test
         run: |
           # public URL through Traefik

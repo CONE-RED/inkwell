@@ -55,10 +55,13 @@ def _clean(s: str) -> str:
     return ANSI_RE.sub("", s).replace("\r", "").strip()
 
 
+def _dir_name(uid: str) -> str:
+    return uid if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", uid) else hashlib.sha256(uid.encode()).hexdigest()
+
+
 def user_dir(uid: str) -> Path:
-    """The user's own CLAUDE_CONFIG_DIR."""
-    name = uid if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", uid) else hashlib.sha256(uid.encode()).hexdigest()
-    d = USERS_DIR / name
+    """The user's own CLAUDE_CONFIG_DIR (created on first use)."""
+    d = USERS_DIR / _dir_name(uid)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -253,6 +256,33 @@ async def page():
     return PAGE
 
 
+# ---------------------------------------------------------------- cleanup of deleted users
+
+def prune(existing_ids, dry_run=False) -> list:
+    """Remove the Claude sign-in (and sessions) of every user dir that does not belong to an
+    existing Inkwell user. Called by cr/scripts/prune-claude-accounts.sh with the ids from webui."""
+    import shutil
+    import subprocess
+
+    ids = {i for i in existing_ids if i}
+    if not ids:  # an empty list means the lookup failed, never "everybody was deleted"
+        raise SystemExit("refusing to prune: empty user list")
+    keep = {_dir_name(i) for i in ids}
+    gone = [d for d in USERS_DIR.iterdir() if d.is_dir() and d.name not in keep]
+    for d in gone:
+        if dry_run:
+            continue
+        env = {k: v for k, v in os.environ.items() if k not in SHARED_AUTH_ENV}
+        env["CLAUDE_CONFIG_DIR"] = str(d)
+        try:  # best effort: let the CLI drop the login properly before the files go
+            subprocess.run([CLAUDE, "auth", "logout"], env=env, cwd=WORKDIR, timeout=20,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
+    return [d.name for d in gone]
+
+
 PAGE = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Inkwell · Ваш Claude</title>
@@ -318,3 +348,18 @@ $('out').onclick=async()=>{if(!confirm('Отключить ваш Claude? Чат
  try{await api('logout',{});await refresh()}catch(e){err(e)}};
 refresh();
 </script></body></html>"""
+
+
+if __name__ == "__main__":  # python claude_login.py prune [--dry-run] < ids.json
+    import shutil
+    import sys
+
+    if sys.argv[1:2] != ["prune"]:
+        raise SystemExit("usage: claude_login.py prune [--dry-run] < ids.json")
+    home = Path.home()
+    init(os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "claude",
+         os.environ.get("BRIDGE_WORKDIR", str(home / "workdir")),
+         Path(os.environ.get("BRIDGE_STATE_DIR", home / ".claude")) / "users")
+    dry = "--dry-run" in sys.argv
+    removed = prune(json.load(sys.stdin), dry_run=dry)
+    print(json.dumps({"dry_run": dry, "removed": removed}))

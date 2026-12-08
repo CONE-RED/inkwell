@@ -26,6 +26,7 @@
 | `cr/webui/` | официальный образ Open WebUI (версия закреплена) + наши UI-дефолты (`static/loader.js`: крупнее текст, открытый сайдбар) |
 | `cr/bridge/` | мост OpenAI API → Claude Code CLI |
 | `cr/scripts/init-env.sh` | создаёт `cr/.env` со случайными секретами |
+| `cr/scripts/prune-claude-accounts.sh` | удаляет вход в Claude у удалённых пользователей (cron) |
 | `cr/scripts/backup.sh` | бэкап БД и файлов в `~/backups/inkwell` (хранит 14 последних) |
 
 ## CI/CD
@@ -65,6 +66,9 @@ cd cr && docker compose up -d --build
 Учётки, сессии и кэш не смешиваются между людьми, переживают рестарты, токен обновляет сам CLI.
 `/claude-auth` проверяет сессию Inkwell через Open WebUI (pending-пользователям нельзя), POST — только с нашего origin.
 Общие `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` мост намеренно игнорирует.
+
+Удалили пользователя в Inkwell → его вход в Claude стирается ночью (cron 04:17, `cr/scripts/prune-claude-accounts.sh`,
+лог `~/logs/inkwell-prune.log`; ставится деплоем). Вручную: `bash cr/scripts/prune-claude-accounts.sh [--dry-run]`.
 
 ## Важно
 
