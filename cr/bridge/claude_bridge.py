@@ -1,30 +1,57 @@
 """
-Inkwell bridge: OpenAI-compatible API -> Claude Code CLI.
+Inkwell bridge: OpenAI-compatible API -> Claude Code CLI, done the CoVibeCode way.
 
-Open WebUI talks to this service as if it were an OpenAI endpoint. Every request becomes a
-one-shot `claude -p` call: no tools, no MCP, no CLAUDE.md, nothing saved on disk (the chat
-history lives in Open WebUI).
+Open WebUI sends the whole chat on every request (OpenAI style). Re-sending it as one big text
+would defeat Claude's prompt cache and drop images. Instead the bridge keeps real Claude Code
+sessions and only sends the NEW user message:
+
+  * messages go in via `--input-format stream-json` as real Anthropic content blocks
+    (text, images, PDFs), not as a flattened transcript;
+  * after every turn we remember "conversation state -> Claude session id";
+  * the next request whose history matches a remembered state resumes it with
+    `--resume <id> --fork-session` and sends only the last user message, so the history
+    is read from the prompt cache instead of being re-written;
+  * forking makes every remembered state immutable, so regenerate / edit-last-message /
+    branching in Open WebUI just fork from the right point;
+  * no match (old chat, edited history, bridge restarted without its volume) -> one
+    "replay" turn with the transcript, after which the chat is cached again.
+
+The state key = system prompt + roles + assistant replies. User texts are left out on purpose:
+Open WebUI injects RAG context into user messages, which would otherwise never match.
 
 Auth for Claude (whichever is set in the environment):
   CLAUDE_CODE_OAUTH_TOKEN  - Claude subscription token from `claude setup-token`
-  ANTHROPIC_API_KEY        - Anthropic API key (pay per token; the right choice for a team)
+  ANTHROPIC_API_KEY        - Anthropic API key
 
-Bridge settings:
-  BRIDGE_API_KEY        - if set, callers must send `Authorization: Bearer <key>`
-  BRIDGE_HOST / PORT    - listen address (default 127.0.0.1:8765)
-  BRIDGE_CONCURRENCY    - max parallel claude processes (default 4)
-  CLAUDE_BIN            - path to the claude binary (default: found on PATH)
+Settings:
+  BRIDGE_API_KEY           - if set, callers must send `Authorization: Bearer <key>`
+  BRIDGE_HOST / PORT       - listen address (default 127.0.0.1:8765)
+  BRIDGE_CONCURRENCY       - max parallel claude processes (default 4)
+  BRIDGE_STATE_DIR         - where the state map lives (default ~/.claude)
+  BRIDGE_SESSION_TTL_DAYS  - forget sessions not used for this long (default 30)
+  CLAUDE_BIN               - path to the claude binary (default: found on PATH)
 """
 import asyncio
+import base64
+import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import shutil
+import sqlite3
 import time
 import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+log = logging.getLogger("bridge")
+logging.basicConfig(level=os.environ.get("BRIDGE_LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)s %(message)s")
 
 
 def _find_claude() -> str:
@@ -41,8 +68,11 @@ WORKDIR = os.environ.get(
     "BRIDGE_WORKDIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_workdir")
 )
 os.makedirs(WORKDIR, exist_ok=True)
+STATE_DIR = Path(os.environ.get("BRIDGE_STATE_DIR", Path.home() / ".claude"))
+STATE_DIR.mkdir(parents=True, exist_ok=True)
 API_KEY = os.environ.get("BRIDGE_API_KEY", "")
 SEM = asyncio.Semaphore(int(os.environ.get("BRIDGE_CONCURRENCY", "4")))
+TTL = float(os.environ.get("BRIDGE_SESSION_TTL_DAYS", "30")) * 86400
 
 MODELS = {
     "claude-opus": "opus",
@@ -54,73 +84,148 @@ DEFAULT_SYSTEM = (
     "You are Claude, a helpful assistant made by Anthropic. "
     "Answer in the user's language. Use Markdown when it helps."
 )
+IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+DATA_URL = re.compile(r"^data:([\w/+.-]+);base64,(.*)$", re.S)
 
 app = FastAPI(title="inkwell-bridge")
 
 
-def _check_auth(req: Request):
-    if not API_KEY:
-        return
-    got = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
-    if not hmac.compare_digest(got, API_KEY):
-        raise HTTPException(status_code=401, detail="invalid bridge api key")
+# ---------------------------------------------------------------- state map
+
+class StateMap:
+    def __init__(self, path: Path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute(
+            "create table if not exists state (key text primary key, session text not null, used real not null)"
+        )
+        self.db.commit()
+
+    def get(self, key):
+        row = self.db.execute("select session from state where key=?", (key,)).fetchone()
+        if row:
+            self.db.execute("update state set used=? where key=?", (time.time(), key))
+            self.db.commit()
+        return row[0] if row else None
+
+    def put(self, key, session):
+        self.db.execute("insert or replace into state values (?,?,?)", (key, session, time.time()))
+        self.db.commit()
+
+    def drop(self, key):
+        self.db.execute("delete from state where key=?", (key,))
+        self.db.commit()
+
+    def expire(self):
+        cutoff = time.time() - TTL
+        self.db.execute("delete from state where used < ?", (cutoff,))
+        self.db.commit()
+        live = {r[0] for r in self.db.execute("select session from state")}
+        removed = 0
+        # ONLY the bridge's own project dir (Claude Code names it after the cwd), never the
+        # user's other Claude Code sessions.
+        own = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(WORKDIR))
+        for f in own.glob("*.jsonl") if own.is_dir() else []:
+            if f.stem not in live and f.stat().st_mtime < time.time() - 3600:
+                f.unlink(missing_ok=True)
+                removed += 1
+        return removed
 
 
-def _text(content) -> str:
+STATE = StateMap(STATE_DIR / "bridge-state.sqlite")
+
+
+def state_key(system: str, convo: list) -> str:
+    h = hashlib.sha256(system.encode())
+    for m in convo:
+        h.update(b"\x00" + m["role"].encode())
+        if m["role"] == "assistant":
+            h.update(b"\x01" + _plain_text(m.get("content")).strip().encode())
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- content conversion
+
+def _plain_text(content) -> str:
     if isinstance(content, str):
         return content
-    parts = []
+    return "\n".join(p.get("text", "") for p in content or [] if isinstance(p, dict) and p.get("type") == "text")
+
+
+def to_blocks(content) -> list:
+    """OpenAI message content -> Anthropic content blocks (text, image, document)."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    blocks = []
     for p in content or []:
-        if isinstance(p, dict) and p.get("type") == "text":
-            parts.append(p.get("text", ""))
-        elif isinstance(p, dict) and p.get("type") == "image_url":
-            parts.append("[image omitted: the bridge passes text only]")
-    return "\n".join(parts)
+        if not isinstance(p, dict):
+            continue
+        t = p.get("type")
+        if t == "text" and p.get("text"):
+            blocks.append({"type": "text", "text": p["text"]})
+        elif t == "image_url":
+            url = (p.get("image_url") or {}).get("url", "")
+            m = DATA_URL.match(url)
+            if m and m.group(1) in IMAGE_TYPES:
+                blocks.append({"type": "image",
+                               "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)}})
+            elif url.startswith("http"):
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+        elif t == "file":
+            data = (p.get("file") or {}).get("file_data", "")
+            m = DATA_URL.match(data)
+            if m and m.group(1) == "application/pdf":
+                blocks.append({"type": "document",
+                               "source": {"type": "base64", "media_type": "application/pdf", "data": m.group(2)}})
+    return blocks
 
 
-def build_prompt(messages):
-    system = [_text(m["content"]) for m in messages if m.get("role") == "system"]
-    convo = [m for m in messages if m.get("role") in ("user", "assistant")]
-    if len(convo) == 1:
-        prompt = _text(convo[0]["content"])
-    else:
-        lines = ["Below is our conversation so far. Reply to the last user message.\n"]
-        for m in convo:
-            tag = "user" if m["role"] == "user" else "assistant"
-            lines.append(f"<{tag}>\n{_text(m['content'])}\n</{tag}>")
-        prompt = "\n".join(lines)
-    return ("\n\n".join(system) or DEFAULT_SYSTEM), prompt
+def transcript_blocks(convo: list) -> list:
+    """Fallback when there is no session to resume: history as text + the last message's own blocks."""
+    lines = ["Below is our conversation so far. Reply to the last user message.\n"]
+    for m in convo[:-1]:
+        lines.append(f"<{m['role']}>\n{_plain_text(m.get('content'))}\n</{m['role']}>")
+    lines.append("<user> (the last message follows)")
+    return [{"type": "text", "text": "\n".join(lines)}] + to_blocks(convo[-1].get("content"))
 
 
-async def run_claude(model_alias, system, prompt):
+# ---------------------------------------------------------------- claude process
+
+async def run_claude(model_alias, system, blocks, resume=None):
+    """Yields ("text", str) / ("session", id) / ("error", str) / ("usage", dict)."""
     args = [
         CLAUDE, "-p",
+        "--input-format", "stream-json",
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--model", model_alias,
         "--tools", "",
         "--safe-mode",
         "--strict-mcp-config",
-        "--no-session-persistence",
         "--system-prompt", system,
     ]
+    if resume:
+        args += ["--resume", resume, "--fork-session"]
+    msg = {"type": "user", "uuid": str(uuid.uuid4()),
+           "message": {"role": "user", "content": blocks}}
     async with SEM:
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=WORKDIR,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
+            stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024,
         )
-        proc.stdin.write(prompt.encode("utf-8"))
+        proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
         await proc.stdin.drain()
         proc.stdin.close()
+        session_sent = False
         try:
             async for raw in proc.stdout:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
                 try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
+                    ev = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
+                sid = ev.get("session_id")
+                if sid and not session_sent:
+                    session_sent = True
+                    yield ("session", sid)
                 if ev.get("type") == "stream_event":
                     e = ev.get("event", {})
                     if e.get("type") == "content_block_delta" and e["delta"].get("type") == "text_delta":
@@ -131,12 +236,83 @@ async def run_claude(model_alias, system, prompt):
                     yield ("usage", ev.get("usage") or {})
             await proc.wait()
             if proc.returncode not in (0, None):
-                err = (await proc.stderr.read()).decode("utf-8", "replace")
-                if err.strip():
-                    yield ("error", err.strip()[-2000:])
+                err = (await proc.stderr.read()).decode("utf-8", "replace").strip()
+                yield ("error", err[-2000:] or f"claude exited with {proc.returncode}")
         finally:
             if proc.returncode is None:
                 proc.kill()
+
+
+async def converse(model_alias, messages):
+    """Resume when possible, fall back to a transcript replay; remember the new state."""
+    system = "\n\n".join(_plain_text(m["content"]) for m in messages if m.get("role") == "system") or DEFAULT_SYSTEM
+    convo = [m for m in messages if m.get("role") in ("user", "assistant")]
+    if not convo or convo[-1]["role"] != "user":
+        yield ("error", "last message must be from the user")
+        return
+
+    prefix_key = state_key(system, convo[:-1])
+    resume = STATE.get(prefix_key) if len(convo) > 1 else None
+    attempts = [("resume", resume)] if resume else []
+    attempts.append(("replay" if len(convo) > 1 else "new", None))
+
+    for mode, sid in attempts:
+        blocks = to_blocks(convo[-1].get("content")) if mode != "replay" else transcript_blocks(convo)
+        out, session, failed = [], None, None
+        async for kind, val in run_claude(model_alias, system, blocks, resume=sid):
+            if kind == "session":
+                session = val
+            elif kind == "text":
+                out.append(val)
+                yield ("text", val)
+            elif kind == "error":
+                failed = val
+            elif kind == "usage":
+                log.info("turn mode=%s model=%s in=%s cache_read=%s cache_write=%s out=%s",
+                         mode, model_alias, val.get("input_tokens"), val.get("cache_read_input_tokens"),
+                         val.get("cache_creation_input_tokens"), val.get("output_tokens"))
+                yield ("usage", val)
+        if failed and not out and mode == "resume":
+            log.warning("resume of %s failed (%s), replaying", sid, failed[:200])
+            STATE.drop(prefix_key)
+            continue
+        if failed:
+            yield ("error", failed)
+        if session and out and not failed:
+            reply = {"role": "assistant", "content": "".join(out)}
+            STATE.put(state_key(system, convo + [reply]), session)
+        return
+
+
+async def _janitor():
+    while True:
+        try:
+            n = STATE.expire()
+            if n:
+                log.info("janitor: removed %d stale session files", n)
+        except Exception as e:  # never let cleanup kill the service
+            log.warning("janitor: %s", e)
+        await asyncio.sleep(3600)
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    task = asyncio.create_task(_janitor())
+    yield
+    task.cancel()
+
+
+app.router.lifespan_context = _lifespan
+
+
+# ---------------------------------------------------------------- HTTP
+
+def _check_auth(req: Request):
+    if not API_KEY:
+        return
+    got = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(got, API_KEY):
+        raise HTTPException(status_code=401, detail="invalid bridge api key")
 
 
 @app.get("/health")
@@ -159,7 +335,7 @@ async def chat(req: Request):
     body = await req.json()
     model = body.get("model", "claude-sonnet")
     alias = MODELS.get(model, model)
-    system, prompt = build_prompt(body.get("messages", []))
+    messages = body.get("messages", [])
     cid = "chatcmpl-" + uuid.uuid4().hex
     created = int(time.time())
 
@@ -172,7 +348,7 @@ async def chat(req: Request):
     if body.get("stream"):
         async def gen():
             yield chunk({"role": "assistant"})
-            async for kind, val in run_claude(alias, system, prompt):
+            async for kind, val in converse(alias, messages):
                 if kind == "text":
                     yield chunk({"content": val})
                 elif kind == "error":
@@ -182,7 +358,7 @@ async def chat(req: Request):
         return StreamingResponse(gen(), media_type="text/event-stream")
 
     out, usage = [], {}
-    async for kind, val in run_claude(alias, system, prompt):
+    async for kind, val in converse(alias, messages):
         if kind == "text":
             out.append(val)
         elif kind == "error":

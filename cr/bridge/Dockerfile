@@ -18,7 +18,7 @@ RUN pip uninstall -y pip setuptools wheel 2>/dev/null; true
 COPY --from=claude /claude /usr/local/bin/claude
 COPY claude_bridge.py .
 
-RUN useradd --create-home --uid 1000 app
+RUN useradd --create-home --uid 1000 app && install -d -o app -g app /home/app/.claude
 ENV BRIDGE_HOST=0.0.0.0 \
     BRIDGE_PORT=8765 \
     BRIDGE_WORKDIR=/home/app/workdir \

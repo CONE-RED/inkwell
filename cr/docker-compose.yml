@@ -79,9 +79,12 @@ services:
     tmpfs:
       - /tmp
       - /home/app:uid=1000,gid=1000
+    volumes:
+      - claude-sessions:/home/app/.claude   # resumable Claude sessions + state map (prompt cache across turns)
 
 volumes:
   data: {}
+  claude-sessions: {}
 
 networks:
   proxy:
