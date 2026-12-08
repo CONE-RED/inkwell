@@ -78,7 +78,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-      - /home/node:uid=1000,gid=1000
+      - /home/app:uid=1000,gid=1000
 
 volumes:
   data: {}
