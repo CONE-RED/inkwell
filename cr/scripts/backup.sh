@@ -3,6 +3,7 @@
 # Usage on the box: bash cr/scripts/backup.sh [label]     -> ~/backups/inkwell/<ts>_<label>.tgz
 # Keeps the 14 newest archives.
 set -euo pipefail
+umask 077                      # backups contain users' chats
 C=inkwell-webui
 DIR="${BACKUP_DIR:-$HOME/backups/inkwell}"
 LABEL="${1:-manual}"
