@@ -23,7 +23,7 @@
 | Путь | Что |
 |---|---|
 | `cr/docker-compose.yml` | сервисы, Traefik-лейблы, настройки Open WebUI |
-| `cr/webui/` | официальный образ Open WebUI (версия закреплена) + наши UI-дефолты (`static/loader.js`: крупнее текст, открытый сайдбар) |
+| `cr/webui/` | официальный образ Open WebUI (версия закреплена) + наше: `static/loader.js` (крупнее текст, открытый сайдбар, плашка «подключите Claude», мета для iPhone), иконки и PWA-манифест |
 | `cr/bridge/` | мост OpenAI API → Claude Code CLI |
 | `cr/scripts/init-env.sh` | создаёт `cr/.env` со случайными секретами |
 | `cr/scripts/prune-claude-accounts.sh` | удаляет вход в Claude у удалённых пользователей (cron) |
@@ -69,6 +69,16 @@ cd cr && docker compose up -d --build
 
 Удалили пользователя в Inkwell → его вход в Claude стирается ночью (cron 04:17, `cr/scripts/prune-claude-accounts.sh`,
 лог `~/logs/inkwell-prune.log`; ставится деплоем). Вручную: `bash cr/scripts/prune-claude-accounts.sh [--dry-run]`.
+
+## С телефона (приложение)
+
+Inkwell ставится как приложение (PWA), магазин не нужен:
+- **iPhone:** Safari → inkwell.apps.cone.red → «Поделиться» → «На экран „Домой“».
+- **Android:** Chrome → меню ⋮ → «Установить приложение» (или баннер внизу).
+
+Иконка и название — `cr/webui/static/` (иконки генерит `cr/webui/make-icons.py`), манифест `inkwell-manifest.json`
+подставляется через `EXTERNAL_PWA_MANIFEST_URL`. **Лицензия Open WebUI:** свой брендинг можно, пока у сервиса
+≤ 50 пользователей за 30 дней; больше — вернуть «Open WebUI» в название/лого или брать enterprise-лицензию.
 
 ## Важно
 

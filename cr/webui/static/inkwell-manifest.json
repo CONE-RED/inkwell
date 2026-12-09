@@ -1,0 +1,19 @@
+{
+  "name": "Inkwell",
+  "short_name": "Inkwell",
+  "description": "Чат с Claude для тех, кто пишет",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#121212",
+  "theme_color": "#121212",
+  "lang": "ru",
+  "icons": [
+    { "src": "/static/inkwell-192.png", "type": "image/png", "sizes": "192x192", "purpose": "any" },
+    { "src": "/static/inkwell-512.png", "type": "image/png", "sizes": "512x512", "purpose": "any" },
+    { "src": "/static/inkwell-maskable-512.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable" }
+  ],
+  "share_target": { "action": "/", "method": "GET", "params": { "text": "shared" } }
+}

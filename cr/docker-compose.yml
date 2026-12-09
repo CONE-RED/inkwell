@@ -27,6 +27,9 @@ services:
       # DB wins. Change them in Admin > Settings, or set RESET_CONFIG_ON_START=true once.
       WEBUI_URL: https://inkwell.apps.cone.red
       WEBUI_NAME: Inkwell
+      # Installable app (PWA) as "Inkwell" with our icon; webui serves this file as /manifest.json.
+      # Open WebUI LICENSE: rebranding is allowed only while <= 50 end users / 30 days.
+      EXTERNAL_PWA_MANIFEST_URL: http://localhost:8080/static/inkwell-manifest.json
       ENABLE_OLLAMA_API: "False"
       ENABLE_OPENAI_API: "True"
       ENABLE_FORWARD_USER_INFO_HEADERS: "True"             # bridge runs each user on their OWN Claude account

@@ -111,6 +111,7 @@ class Login:
         self.proc = None
         self.out = ""
         self.started = 0.0
+        self.url = None
         self.lock = asyncio.Lock()
         self.cache = (0.0, None)
 
@@ -130,6 +131,13 @@ class Login:
         if self.proc and self.proc.returncode is None:
             self.proc.kill()
         self.proc = None
+        self.url = None
+
+    @property
+    def pending(self) -> bool:
+        """A sign-in is waiting for its code (survives the page reloading, e.g. on a phone)."""
+        return bool(self.url and self.proc and self.proc.returncode is None
+                    and time.time() - self.started < LOGIN_TTL)
 
     async def start(self) -> str:
         async with self.lock:
@@ -147,7 +155,8 @@ class Login:
             while time.time() < deadline:
                 m = URL_RE.search(_clean(self.out))
                 if m and "Paste code" in self.out:
-                    return m.group(0)
+                    self.url = m.group(0)
+                    return self.url
                 if self.proc.returncode is not None:
                     break
                 await asyncio.sleep(0.2)
@@ -171,7 +180,7 @@ class Login:
                 raise HTTPException(504, "claude auth login did not finish")
             await asyncio.sleep(0.1)  # let the drain task pick up the last output
             msg = _clean(self.out[mark:])
-            self.proc = None
+            self.proc = self.url = None
             self.cache = (0.0, None)
             if proc.returncode != 0:
                 raise HTTPException(400, msg or f"login failed (exit {proc.returncode})")
@@ -225,7 +234,10 @@ async def status(req: Request, quick: int = 0):
         return {"loggedIn": await lg.logged_in()}
     s = await lg.status()
     keep = ("loggedIn", "authMethod", "email", "orgName", "subscriptionType", "error")
-    return {k: s[k] for k in keep if k in s}
+    out = {k: s[k] for k in keep if k in s}
+    if lg.pending:
+        out.update(pending=True, url=lg.url)
+    return out
 
 
 @router.post("/start")
@@ -240,6 +252,14 @@ async def code(req: Request):
     if not c or len(c) > 2000:
         raise HTTPException(400, "empty code")
     return await login_for(uid).submit(c)
+
+
+@router.post("/cancel")
+async def cancel(req: Request):
+    lg = login_for(await require_user(req, mutating=True))
+    async with lg.lock:
+        lg._kill()
+    return {"ok": True}
 
 
 @router.post("/logout")
@@ -284,21 +304,31 @@ def prune(existing_ids, dry_run=False) -> list:
 
 
 PAGE = """<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#171717" media="(prefers-color-scheme: dark)">
+<meta name="robots" content="noindex,nofollow">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.json">
 <title>Inkwell · Ваш Claude</title>
 <style>
  :root{color-scheme:light dark;--fg:#1a1a1a;--mut:#6b6b6b;--bg:#fafaf9;--card:#fff;--bd:#e5e5e3;--acc:#c96442}
  @media(prefers-color-scheme:dark){:root{--fg:#ececec;--mut:#9a9a9a;--bg:#171717;--card:#212121;--bd:#333;--acc:#d97757}}
  *{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);
-  display:grid;place-items:center;min-height:100vh;padding:24px}
+  display:grid;place-items:center;min-height:100vh;min-height:100dvh;
+  padding:max(24px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+  -webkit-text-size-adjust:100%}
+ @media(max-width:480px){.card{padding:22px 18px}}
  .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:28px;max-width:520px;width:100%}
  h1{font-size:20px;margin:0 0 4px}.mut{color:var(--mut);font-size:14px}
  .st{margin:20px 0;padding:12px 14px;border-radius:10px;border:1px solid var(--bd)}
  .ok{border-color:#3a9a5b}.bad{border-color:var(--acc)}
- button{font:inherit;padding:10px 16px;border-radius:10px;border:0;background:var(--acc);color:#fff;cursor:pointer}
- button.sec{background:transparent;color:var(--fg);border:1px solid var(--bd)}
+ button,.btn{font:inherit;min-height:44px;padding:10px 16px;border-radius:10px;border:0;background:var(--acc);color:#fff;
+  cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}
+ button.sec,.btn.sec{background:transparent;color:var(--fg);border:1px solid var(--bd)}
  button:disabled{opacity:.5;cursor:default}
- input{font:inherit;width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--bd);background:transparent;color:inherit;margin:8px 0 12px}
+ input{font:inherit;font-size:16px;min-height:44px;width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--bd);background:transparent;color:inherit;margin:8px 0 12px}
  ol{padding-left:20px}li{margin:6px 0}a{color:var(--acc)}.err{color:var(--acc);white-space:pre-wrap;font-size:14px}
  .row{display:flex;gap:8px;flex-wrap:wrap}[hidden]{display:none!important}
 </style></head><body><div class="card">
@@ -311,9 +341,12 @@ PAGE = """<!doctype html>
    <button id="out" class="sec" hidden>Отключить</button></div>
  </div>
  <div id="step2" hidden>
-  <ol><li><a id="link" target="_blank" rel="noopener">Откройте claude.ai</a> и разрешите доступ.</li>
-   <li>Скопируйте код, который покажет claude.ai, и вставьте сюда:</li></ol>
-  <input id="code" placeholder="Код авторизации" autocomplete="off">
+  <ol><li>Откройте claude.ai и разрешите доступ:<br>
+    <a id="link" class="btn" target="_blank" rel="noopener" style="margin-top:8px">Открыть claude.ai ↗</a></li>
+   <li>Скопируйте код, который покажет claude.ai, вернитесь сюда и вставьте его:</li></ol>
+  <div class="row" style="flex-wrap:nowrap"><input id="code" placeholder="Код авторизации" autocomplete="off"
+    autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done">
+   <button id="paste" class="sec" hidden style="margin:8px 0 12px">Вставить</button></div>
   <div class="row"><button id="send">Готово</button><button id="cancel" class="sec">Отмена</button></div>
  </div>
  <div id="err" class="err"></div>
@@ -335,15 +368,19 @@ async function refresh(){
    $('go').textContent='Подключить другой аккаунт';$('out').hidden=false}
   else{st.className='st bad';st.textContent='Claude не подключён — без него чат не отвечает.';
    $('go').textContent='Подключить Claude';$('out').hidden=true}
-  $('connect').hidden=false;$('step2').hidden=true}catch(e){err(e)}}
+  if(s.pending&&s.url)showStep2(s.url,false);else{$('connect').hidden=false;$('step2').hidden=true}}catch(e){err(e)}}
+function showStep2(url,fresh){$('link').href=url;$('connect').hidden=true;$('step2').hidden=false;if(fresh)$('code').value=''}
 $('go').onclick=async()=>{$('go').disabled=true;$('err').textContent='';
- try{const {url}=await api('start',{});$('link').href=url;$('connect').hidden=true;$('step2').hidden=false;
-  $('code').value='';window.open(url,'_blank','noopener');$('code').focus()}catch(e){err(e)}
+ try{const {url}=await api('start',{});showStep2(url,true)}catch(e){err(e)}
  $('go').disabled=false};
+if(navigator.clipboard&&navigator.clipboard.readText){$('paste').hidden=false;
+ $('paste').onclick=async()=>{try{$('code').value=(await navigator.clipboard.readText()).trim()}catch(e){$('code').focus()}}}
+// back from claude.ai (phones may have frozen or reloaded the page): re-check
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('step2').hidden)refresh()});
 $('send').onclick=async()=>{const c=$('code').value.trim();if(!c)return;$('send').disabled=true;
  try{await api('code',{code:c});await refresh()}catch(e){err(e)}$('send').disabled=false};
 $('code').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
-$('cancel').onclick=refresh;
+$('cancel').onclick=async()=>{try{await api('cancel',{})}catch(e){}refresh()};
 $('out').onclick=async()=>{if(!confirm('Отключить ваш Claude? Чат перестанет отвечать, пока не подключите снова.'))return;
  try{await api('logout',{});await refresh()}catch(e){err(e)}};
 refresh();
