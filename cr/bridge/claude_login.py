@@ -3,7 +3,8 @@
 OAuth sign-in Claude Code / CoVibeCode do (`claude auth login`), driven from the browser because
 the bridge runs on a server. There is no shared account.
 
-  GET  /claude-auth/         page
+  GET  /claude-auth/         page; once connected it only says "Готово".
+                             /claude-auth/?manage=1 has "other account" / "disconnect"
   GET  /claude-auth/status   {loggedIn, email, ...}; ?quick=1 = cached yes/no only (for the banner)
   POST /claude-auth/start    spawns `claude auth login` for the caller, returns the claude.ai URL
   POST /claude-auth/code     feeds the code claude.ai shows back into that process
@@ -72,8 +73,8 @@ def claude_env(uid: str) -> dict:
     return env
 
 
-def public_url() -> str:
-    return (PUBLIC_ORIGIN or "") + "/claude-auth/"
+def public_url(manage=False) -> str:
+    return (PUBLIC_ORIGIN or "") + "/claude-auth/" + ("?manage=1" if manage else "")
 
 
 # ---------------------------------------------------------------- who is calling
@@ -331,7 +332,16 @@ PAGE = """<!doctype html>
  input{font:inherit;font-size:16px;min-height:44px;width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--bd);background:transparent;color:inherit;margin:8px 0 12px}
  ol{padding-left:20px}li{margin:6px 0}a{color:var(--acc)}.err{color:var(--acc);white-space:pre-wrap;font-size:14px}
  .row{display:flex;gap:8px;flex-wrap:wrap}[hidden]{display:none!important}
+ #done{text-align:center;padding:20px 0 8px}#done svg{width:112px;height:112px;display:block;margin:0 auto 16px}
+ #done h1{font-size:32px;margin:0 0 24px}#done .btn{width:100%;font-size:18px;min-height:52px}
 </style></head><body><div class="card">
+ <div id="done" hidden>
+  <svg viewBox="0 0 112 112" aria-hidden="true"><circle cx="56" cy="56" r="56" fill="#2e9e5b"/>
+   <path d="M33 58l16 16 31-34" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  <h1 role="status">Готово</h1>
+  <a class="btn" href="/">Перейти в чат</a>
+ </div>
+ <div id="main">
  <h1>Ваш Claude</h1>
  <div class="mut">Inkwell отвечает через <b>вашу</b> подписку Claude — как Claude Code на компьютере.
   Аккаунт виден только вам, у каждого пользователя он свой.</div>
@@ -351,8 +361,12 @@ PAGE = """<!doctype html>
  </div>
  <div id="err" class="err"></div>
  <p class="mut"><a href="/">← В Inkwell</a></p>
+ </div>
 </div><script>
 const $=id=>document.getElementById(id), B='/claude-auth/';
+// Connected = just "Готово": nothing to break by accident. Switch / disconnect live on ?manage=1 only.
+let manage=new URLSearchParams(location.search).has('manage');
+function showDone(on){$('done').hidden=!on;$('main').hidden=on}
 async function api(p,body){
  const r=await fetch(B+p,{method:body?'POST':'GET',credentials:'same-origin',
   headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
@@ -363,6 +377,8 @@ function err(e){if(e)$('err').textContent=e.message||String(e)}
 async function refresh(){
  $('err').textContent='';
  try{const s=await api('status');const st=$('st');
+  showDone(!!s.loggedIn&&!manage);
+  if(s.loggedIn&&!manage)return;
   if(s.loggedIn){st.className='st ok';st.textContent='✓ Подключён'+(s.email?': '+s.email:'')+
     (s.subscriptionType?' ('+s.subscriptionType+')':'');
    $('go').textContent='Подключить другой аккаунт';$('out').hidden=false}
@@ -378,7 +394,7 @@ if(navigator.clipboard&&navigator.clipboard.readText){$('paste').hidden=false;
 // back from claude.ai (phones may have frozen or reloaded the page): re-check
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('step2').hidden)refresh()});
 $('send').onclick=async()=>{const c=$('code').value.trim();if(!c)return;$('send').disabled=true;
- try{await api('code',{code:c});await refresh()}catch(e){err(e)}$('send').disabled=false};
+ try{await api('code',{code:c});manage=false;history.replaceState(null,'',B);await refresh()}catch(e){err(e)}$('send').disabled=false};
 $('code').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
 $('cancel').onclick=async()=>{try{await api('cancel',{})}catch(e){}refresh()};
 $('out').onclick=async()=>{if(!confirm('Отключить ваш Claude? Чат перестанет отвечать, пока не подключите снова.'))return;

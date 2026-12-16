@@ -61,6 +61,8 @@ cd cr && docker compose up -d --build
 1. Пользователь входит в Inkwell. Пока Claude не подключён, сверху висит плашка «Подключите свой аккаунт Claude».
 2. **https://inkwell.apps.cone.red/claude-auth/** → «Подключить Claude» → claude.ai → разрешить → код → «Готово».
 
+После подключения страница показывает только «Готово». Сменить или отключить аккаунт: `/claude-auth/?manage=1`.
+
 Как устроено: Open WebUI передаёт мосту id пользователя (`ENABLE_FORWARD_USER_INFO_HEADERS`), мост запускает
 `claude` этого пользователя с его `CLAUDE_CONFIG_DIR` = `~/.claude/users/<id>` в volume `inkwell_claude-sessions`.
 Учётки, сессии и кэш не смешиваются между людьми, переживают рестарты, токен обновляет сам CLI.

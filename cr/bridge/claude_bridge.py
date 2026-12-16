@@ -285,6 +285,11 @@ async def converse(uid, model_alias, messages):
             if not out and not await claude_login.login_for(uid).logged_in():
                 failed = ("Ваш Claude не подключён. Подключите свой аккаунт Claude: "
                           + claude_login.public_url())
+            elif not out and re.search(r"\b401\b|authenticat|oauth|/login", failed, re.I):
+                # credentials exist but Claude rejects them (revoked/expired): the plain page would
+                # just say "Готово", so send the user to the one with the reconnect button
+                log.warning("claude rejected the sign-in of user %s: %s", uid, failed[:200])
+                failed = "Вход в Claude устарел. Подключите аккаунт заново: " + claude_login.public_url(manage=True)
             yield ("error", failed)
         if session and out and not failed:
             reply = {"role": "assistant", "content": "".join(out)}
