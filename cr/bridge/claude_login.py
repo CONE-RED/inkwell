@@ -336,7 +336,7 @@ PAGE = """<!doctype html>
  .row{display:flex;gap:8px;flex-wrap:wrap}[hidden]{display:none!important}
  :root[data-theme=light]{color-scheme:light;--fg:#1a1a1a;--mut:#6b6b6b;--acc:#c96442;--bd:#e5e5e3}
  :root[data-theme=dark]{color-scheme:dark;--fg:#ececec;--mut:#9a9a9a;--acc:#d97757;--bd:#3a3a3a}
- .emb body{display:block;place-items:normal;min-height:0;background:transparent;padding:20px}.emb .card{border:0;background:none;padding:0;max-width:none}.emb #main{max-width:560px}
+ .emb body{display:block;place-items:normal;min-height:0;background:transparent;padding:20px}.emb .card{border:0;background:none;padding:0;max-width:none}.emb #main{max-width:560px;margin:0 auto}
  .emb #done .btn,.emb .home,html:not(.emb) .emb-only{display:none!important}
  button.link{background:none;color:var(--mut);padding:0;font-size:14px;text-decoration:underline;margin-top:12px}
  #done{text-align:center;padding:20px 0 8px}#done svg{width:112px;height:112px;display:block;margin:0 auto 16px}

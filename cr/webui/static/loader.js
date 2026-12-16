@@ -68,6 +68,10 @@
     try { localStorage.setItem('iw-all-settings', on ? '1' : '0'); } catch (e) {}
     var b = document.getElementById('iw-nav-all');
     if (b) b.textContent = on ? 'Скрыть лишние настройки' : 'Показать все настройки';
+    // never stay on a section that is no longer in the menu
+    var cur = document.querySelector('#settings-tabs-container [role="tab"][aria-selected="true"]');
+    var first = document.querySelector('#settings-tabs-container [aria-controls="tab-general"]');
+    if (!on && cur && first && getComputedStyle(cur).display === 'none') first.click();
   }
   var all = false;
   try { all = localStorage.getItem('iw-all-settings') === '1'; } catch (e) {}

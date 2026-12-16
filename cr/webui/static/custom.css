@@ -31,9 +31,10 @@ html:not([data-iw-all]) body:not(:has(#search-input-settings-modal:not(:placehol
   }
 }
 
-/* ---- calmer layout for the personal tabs, in both modes */
-#tab-general, #tab-account, #tab-audio, #tab-notifications, #tab-personalization, #tab-data-controls {
-  max-width: 44rem;
+/* Open WebUI already centres the settings column (58rem) on wide screens; don't cap widths here.
+   Only bring the Save button from the far corner to the edge of that column. */
+:is(#tab-general, #tab-account, #tab-audio, #tab-personalization) > div:last-child:has(> button[type='submit']) {
+  padding-inline-end: max(1.25rem, calc((100% - 58rem) / 2)) !important;
 }
 #settings-tabs-container [role='tab'], .iw-nav { min-height: 2.25rem; }
 
