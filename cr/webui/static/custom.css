@@ -1,0 +1,63 @@
+/* Inkwell styles on top of the official Open WebUI image (custom.css is its empty hook).
+   Works together with the "Settings" part of loader.js.
+
+   Simple settings: by default only what a writer needs is visible: Claude, theme / language / text
+   size, name + password, archived chats. Everything else is hidden, not removed: "Показать все
+   настройки" sets html[data-iw-all]. Searching also shows everything, so nothing is unreachable.
+   If an Open WebUI update renames something, the worst case is that an extra setting shows up. */
+
+/* ---- which tabs (admin tabs are never touched) */
+html:not([data-iw-all]) #settings-tabs-container:not(:has(#search-input-settings-modal:not(:placeholder-shown)))
+  :is([aria-controls='tab-shortcuts'], [aria-controls='tab-audio'], [aria-controls='tab-personalization'],
+      [aria-controls='tab-notifications'], [aria-controls='tab-data-controls'], [aria-controls='tab-usage']) {
+  display: none;
+}
+
+/* ---- which rows: while searching (body:has(...)) all of them are back */
+html:not([data-iw-all]) body:not(:has(#search-input-settings-modal:not(:placeholder-shown))) {
+  /* Предпочтения: theme, language, interface scale. They save themselves, so no Save button. */
+  #tab-general > div:first-child > section > div > :is(div:has(input[type='color']), div:has(input[type='color']) + p),
+  #tab-general > div:first-child > .mt-8 > div > :not(:has(#ui-scale-label)),
+  #tab-general > div:first-child > .mt-8 > div > .contents > :not(:has(#ui-scale-label)),
+  #tab-general > div:last-child:has(button[type='submit']) {
+    display: none;
+  }
+  #tab-general > div:first-child > .mt-8 { margin-top: 0.5rem; }
+
+  /* Профиль: photo, name, password */
+  #tab-account section:first-of-type:has(input[autocomplete='name']) > div
+    > :not(:has(img)):not(:has(input[autocomplete='name'])) {
+    display: none;
+  }
+}
+
+/* ---- calmer layout for the personal tabs, in both modes */
+#tab-general, #tab-account, #tab-audio, #tab-notifications, #tab-personalization, #tab-data-controls {
+  max-width: 44rem;
+}
+#settings-tabs-container [role='tab'], .iw-nav { min-height: 2.25rem; }
+
+/* ---- our own items in the settings menu */
+.iw-nav {
+  display: flex; align-items: center; gap: 0.375rem; flex-shrink: 0; padding: 0 0.5rem;
+  border-radius: 0.5rem; font-size: 0.75rem; text-align: start; white-space: nowrap; cursor: pointer; opacity: 0.85;
+}
+.iw-nav:hover { opacity: 1; }
+.iw-nav svg { width: 0.875rem; height: 0.875rem; flex-shrink: 0; }
+.iw-nav .iw-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; margin-inline-start: auto; }
+.iw-dot[data-on='1'] { background: #2e9e5b; }
+.iw-dot[data-on='0'] { background: #c96442; }
+#iw-nav-all { opacity: 0.6; }
+@media (min-width: 768px) {
+  .iw-nav { width: 100%; }
+  #iw-nav-all { margin-top: 0.5rem; }
+}
+
+/* ---- "Claude" opened: our panel replaces the Open WebUI one */
+#iw-claude-panel { display: none; }
+[data-iw='claude'] > #iw-claude-panel { display: block; flex: 1 1 0%; min-width: 0; min-height: 0; border: 0; width: 100%; background: transparent; }
+[data-iw='claude'] > :not(#settings-tabs-container):not(#iw-claude-panel) { display: none !important; }
+[data-iw='claude'] #iw-nav-claude { background: rgb(127 127 127 / 0.14); opacity: 1; }
+[data-iw='claude'] [role='tab'][aria-selected='true'] { background: transparent !important; }
+/* the banner would cover the menu, which has its own Claude item with an orange dot */
+body:has(#settings-tabs-container) #iw-claude { display: none; }

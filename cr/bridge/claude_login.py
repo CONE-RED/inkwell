@@ -5,6 +5,7 @@ the bridge runs on a server. There is no shared account.
 
   GET  /claude-auth/         page; once connected it only says "Готово".
                              /claude-auth/?manage=1 has "other account" / "disconnect"
+                             ?embed=1&theme=dark|light = the Settings > Claude panel
   GET  /claude-auth/status   {loggedIn, email, ...}; ?quick=1 = cached yes/no only (for the banner)
   POST /claude-auth/start    spawns `claude auth login` for the caller, returns the claude.ai URL
   POST /claude-auth/code     feeds the code claude.ai shows back into that process
@@ -274,7 +275,8 @@ async def logout(req: Request):
 @router.get("/", response_class=HTMLResponse)
 async def page():
     # Static; every API call behind it checks the caller's Inkwell session.
-    return PAGE
+    # framed only by Inkwell's own Settings > Claude
+    return HTMLResponse(PAGE, headers={"X-Frame-Options": "SAMEORIGIN"})
 
 
 # ---------------------------------------------------------------- cleanup of deleted users
@@ -332,6 +334,11 @@ PAGE = """<!doctype html>
  input{font:inherit;font-size:16px;min-height:44px;width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--bd);background:transparent;color:inherit;margin:8px 0 12px}
  ol{padding-left:20px}li{margin:6px 0}a{color:var(--acc)}.err{color:var(--acc);white-space:pre-wrap;font-size:14px}
  .row{display:flex;gap:8px;flex-wrap:wrap}[hidden]{display:none!important}
+ :root[data-theme=light]{color-scheme:light;--fg:#1a1a1a;--mut:#6b6b6b;--acc:#c96442;--bd:#e5e5e3}
+ :root[data-theme=dark]{color-scheme:dark;--fg:#ececec;--mut:#9a9a9a;--acc:#d97757;--bd:#3a3a3a}
+ .emb body{display:block;place-items:normal;min-height:0;background:transparent;padding:20px}.emb .card{border:0;background:none;padding:0;max-width:none}.emb #main{max-width:560px}
+ .emb #done .btn,.emb .home,html:not(.emb) .emb-only{display:none!important}
+ button.link{background:none;color:var(--mut);padding:0;font-size:14px;text-decoration:underline;margin-top:12px}
  #done{text-align:center;padding:20px 0 8px}#done svg{width:112px;height:112px;display:block;margin:0 auto 16px}
  #done h1{font-size:32px;margin:0 0 24px}#done .btn{width:100%;font-size:18px;min-height:52px}
 </style></head><body><div class="card">
@@ -340,6 +347,8 @@ PAGE = """<!doctype html>
    <path d="M33 58l16 16 31-34" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></svg>
   <h1 role="status">Готово</h1>
   <a class="btn" href="/">Перейти в чат</a>
+  <div class="emb-only"><div id="who" class="mut"></div>
+   <button id="more" class="link">Сменить или отключить аккаунт</button></div>
  </div>
  <div id="main">
  <h1>Ваш Claude</h1>
@@ -360,24 +369,29 @@ PAGE = """<!doctype html>
   <div class="row"><button id="send">Готово</button><button id="cancel" class="sec">Отмена</button></div>
  </div>
  <div id="err" class="err"></div>
- <p class="mut"><a href="/">← В Inkwell</a></p>
+ <button id="back" class="link" hidden>← Назад</button>
+ <p class="mut home"><a href="/">← В Inkwell</a></p>
  </div>
 </div><script>
 const $=id=>document.getElementById(id), B='/claude-auth/';
 // Connected = just "Готово": nothing to break by accident. Switch / disconnect live on ?manage=1 only.
-let manage=new URLSearchParams(location.search).has('manage');
+const Q=new URLSearchParams(location.search),EMB=Q.has('embed');
+let manage=Q.has('manage');
+if(EMB){document.documentElement.classList.add('emb');document.documentElement.dataset.theme=Q.get('theme')==='dark'?'dark':'light';
+ $('done').querySelector('h1').textContent='Claude подключён'}
 function showDone(on){$('done').hidden=!on;$('main').hidden=on}
 async function api(p,body){
  const r=await fetch(B+p,{method:body?'POST':'GET',credentials:'same-origin',
   headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
  const j=await r.json().catch(()=>({}));
- if(r.status===401){location.href='/auth?redirect='+encodeURIComponent(B);throw 0}
+ if(r.status===401){(EMB?top:window).location.href='/auth?redirect='+encodeURIComponent(B);throw 0}
  if(!r.ok)throw new Error(j.detail||('HTTP '+r.status));return j}
 function err(e){if(e)$('err').textContent=e.message||String(e)}
 async function refresh(){
  $('err').textContent='';
  try{const s=await api('status');const st=$('st');
-  showDone(!!s.loggedIn&&!manage);
+  showDone(!!s.loggedIn&&!manage);$('who').textContent=s.email||'';$('back').hidden=!(EMB&&manage&&s.loggedIn);
+  if(EMB)parent.postMessage('iw-claude-changed',location.origin);
   if(s.loggedIn&&!manage)return;
   if(s.loggedIn){st.className='st ok';st.textContent='✓ Подключён'+(s.email?': '+s.email:'')+
     (s.subscriptionType?' ('+s.subscriptionType+')':'');
@@ -394,8 +408,9 @@ if(navigator.clipboard&&navigator.clipboard.readText){$('paste').hidden=false;
 // back from claude.ai (phones may have frozen or reloaded the page): re-check
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('step2').hidden)refresh()});
 $('send').onclick=async()=>{const c=$('code').value.trim();if(!c)return;$('send').disabled=true;
- try{await api('code',{code:c});manage=false;history.replaceState(null,'',B);await refresh()}catch(e){err(e)}$('send').disabled=false};
+ try{await api('code',{code:c});manage=false;if(!EMB)history.replaceState(null,'',B);await refresh()}catch(e){err(e)}$('send').disabled=false};
 $('code').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
+$('more').onclick=()=>{manage=true;refresh()};$('back').onclick=()=>{manage=false;refresh()};
 $('cancel').onclick=async()=>{try{await api('cancel',{})}catch(e){}refresh()};
 $('out').onclick=async()=>{if(!confirm('Отключить ваш Claude? Чат перестанет отвечать, пока не подключите снова.'))return;
  try{await api('logout',{});await refresh()}catch(e){err(e)}};

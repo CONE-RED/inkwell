@@ -152,7 +152,7 @@ jobs:
           # installable app (PWA) is branded Inkwell and its icons load
           curl -sf --max-time 30 "$PUBLIC_URL/manifest.json" | python3 -c "import json,sys; m=json.load(sys.stdin); sys.exit(0 if m.get('short_name')=='Inkwell' and m.get('icons') else 1)" \
             || { echo "::error::manifest.json is not the Inkwell one"; exit 1; }
-          for f in inkwell-192.png inkwell-512.png inkwell-maskable-512.png apple-touch-icon.png favicon.svg; do
+          for f in inkwell-192.png inkwell-512.png inkwell-maskable-512.png apple-touch-icon.png favicon.svg custom.css loader.js; do
             curl -sf -o /dev/null --max-time 30 "$PUBLIC_URL/static/$f" || { echo "::error::missing /static/$f"; exit 1; }
           done
           # the bridge is on proxy only for /claude-auth: it must demand an Inkwell admin session
